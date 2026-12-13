@@ -71,7 +71,7 @@ public final class Repo {
                 return Collections.emptyList();
             }
             next = page.getNextPage();
-            return Vid.fromAll(page.getItems(), allowChannels);
+            return prep(Vid.fromAll(page.getItems(), allowChannels));
         }
     }
 
@@ -84,7 +84,7 @@ public final class Repo {
         Paged p = new Paged();
         p.query = h;
         p.next = info.getNextPage();
-        p.items = Vid.fromAll(info.getRelatedItems(), true);
+        p.items = prep(Vid.fromAll(info.getRelatedItems(), true));
         return p;
     }
 
@@ -108,7 +108,7 @@ public final class Repo {
         Paged p = new Paged();
         p.kioskId = id;
         p.next = info.getNextPage();
-        p.items = Vid.fromAll(info.getRelatedItems(), false);
+        p.items = prep(Vid.fromAll(info.getRelatedItems(), false));
         return p;
     }
 
@@ -144,7 +144,9 @@ public final class Repo {
             d.videos.tab = videosTab;
             d.videos.next = tabInfo.getNextPage();
             d.videos.items = Vid.fromAll(tabInfo.getRelatedItems(), false);
+            for (Vid v : d.videos.items) if (v.uploaderAvatar == null) v.uploaderAvatar = d.avatar;
         }
+        rememberAvatar(d.url, d.avatar);
         // Abo-Eintrag aktuell halten (Name/Bild können sich ändern)
         if (App.db().isSubscribed(url)) App.db().updateChannel(url, d.name, d.avatar);
         return d;
@@ -184,6 +186,16 @@ public final class Repo {
     public static synchronized void invalidateFeed() {
         feedCache = null;
         homeCache = null;
+    }
+
+    /** Im Hintergrund vorladen (z. B. während der Start-Animation). */
+    public static void preloadHome() {
+        Bg.pool().submit(() -> {
+            try {
+                home(false);
+            } catch (Exception ignored) {
+            }
+        });
     }
 
     /** Neueste Videos aller gefolgten Kanäle, neueste zuerst. */
@@ -226,7 +238,7 @@ public final class Repo {
             Integer ra = rank.get(a), rb = rank.get(b);
             return Integer.compare(ra == null ? 99 : ra, rb == null ? 99 : rb);
         });
-        List<Vid> dedup = dedupe(all);
+        List<Vid> dedup = prep(dedupe(all));
         synchronized (Repo.class) {
             feedCache = dedup;
             feedCacheAt = System.currentTimeMillis();
@@ -234,24 +246,164 @@ public final class Repo {
         return new ArrayList<>(dedup);
     }
 
-    // ---------------- Startseite „Für dich“ ----------------
+    // ---------------- Startseite: Empfehlungs-Algorithmus ----------------
 
+    /**
+     * Die persönliche Startseite. Alles wird lokal aus deinem Verlauf und deinen Abos berechnet:
+     * <ul>
+     *   <li>Interessen-Profil: Kanäle, die du oft, lange und kürzlich schaust, und Stichwörter aus deinen Videos</li>
+     *   <li>Kandidaten: neue Videos deiner Abos, „Ähnliche Videos“ zu deinem Verlauf, Angesagtes</li>
+     *   <li>Bewertung nach Quelle, Kanal-Vorliebe, Stichwörtern, Aktualität und Beliebtheit</li>
+     *   <li>Vielfalt: nur wenige Videos pro Kanal, Gesehenes und „Nicht interessiert“ fliegen raus</li>
+     * </ul>
+     * Beim Scrollen wird endlos weiter empfohlen – ausgehend von den bereits gezeigten Videos.
+     */
     public static class Home {
-        /** Abwechselnd VideoGrid.Section und Vid. */
         public List<Object> items = new ArrayList<>();
-        public Paged more;
+
+        final Profile profile;
+        final Set<String> shown = new HashSet<>();
+        final Map<String, Integer> perChannel = new HashMap<>();
+        final java.util.ArrayDeque<String> seedQueue = new java.util.ArrayDeque<>();
+        final Set<String> usedSeeds = new HashSet<>();
+        Paged trending;
+
+        Home(Profile p) {
+            profile = p;
+        }
+
+        boolean accept(Vid v, int channelCap) {
+            if (v == null || v.id == null || v.isShort) return false;
+            if (shown.contains(v.id) || profile.watched.contains(v.id) || profile.hidden.contains(v.id)) return false;
+            String ch = v.uploaderUrl == null ? "" : Db.norm(v.uploaderUrl);
+            if (profile.hidden.contains(ch)) return false;
+            int n = perChannel.containsKey(ch) ? perChannel.get(ch) : 0;
+            if (n >= channelCap) return false;
+            perChannel.put(ch, n + 1);
+            shown.add(v.id);
+            return true;
+        }
+
+        /** Nächste Ladung Empfehlungen beim Scrollen (im Hintergrund aufrufen). */
+        public synchronized List<Vid> more() throws Exception {
+            List<Vid> out = new ArrayList<>();
+            int rounds = 0;
+            while (out.size() < 16 && rounds < 5) {
+                rounds++;
+                String seed = seedQueue.poll();
+                List<Vid> cand;
+                if (seed != null) {
+                    if (!usedSeeds.add(seed)) continue;
+                    try {
+                        cand = related(seed);
+                    } catch (Exception e) {
+                        continue;
+                    }
+                } else if (trending != null && trending.hasMore()) {
+                    cand = trending.more(false);
+                } else {
+                    break;
+                }
+                List<Scored> scored = new ArrayList<>();
+                for (int i = 0; i < cand.size(); i++) {
+                    Vid v = cand.get(i);
+                    scored.add(new Scored(v, profile.score(v, 1.2 * (1 - i / 30.0))));
+                }
+                Collections.sort(scored, (x, y) -> Double.compare(y.score, x.score));
+                for (Scored s : scored) {
+                    if (accept(s.v, 4)) {
+                        out.add(s.v);
+                        if (seedQueue.size() < 30) seedQueue.add(s.v.url);
+                    }
+                }
+            }
+            return prep(out);
+        }
+    }
+
+    /** Was du magst, berechnet aus Verlauf und Abos. */
+    static class Profile {
+        final Map<String, Double> channel = new HashMap<>();
+        final Map<String, Double> words = new HashMap<>();
+        final Set<String> watched = new HashSet<>();
+        final Set<String> hidden;
+        final Set<String> subs;
+        final Random rnd = new Random();
+
+        Profile(List<Vid> history, Set<String> subs, Set<String> hidden) {
+            this.subs = subs;
+            this.hidden = hidden;
+            long now = System.currentTimeMillis();
+            for (Vid h : history) {
+                watched.add(h.id);
+                double ageDays = h.watchedAt > 0 ? (now - h.watchedAt) / 86_400_000.0 : 30;
+                double recency = Math.exp(-ageDays / 21.0);
+                double completion = h.durationSec > 0
+                        ? Math.min(1.0, h.positionMs / (h.durationSec * 1000.0)) : 0.5;
+                double w = recency * (0.3 + completion) * Math.min(3, Math.max(1, h.watchCount));
+                if (h.uploaderUrl != null) add(channel, Db.norm(h.uploaderUrl), w);
+                for (String t : tokens(h.title)) add(words, t, w);
+            }
+            for (String s : subs) add(channel, s, 1.5);
+        }
+
+        static void add(Map<String, Double> m, String k, double v) {
+            Double old = m.get(k);
+            m.put(k, (old == null ? 0 : old) + v);
+        }
+
+        private static final Set<String> STOP = new HashSet<>(java.util.Arrays.asList(
+                "the", "and", "for", "with", "this", "that", "from", "your", "you", "what", "how", "why",
+                "der", "die", "das", "und", "mit", "für", "ein", "eine", "einen", "ist", "nicht", "auf",
+                "den", "dem", "des", "wie", "was", "ich", "wir", "sie", "official", "video", "videos",
+                "full", "neue", "neuer", "neues", "2024", "2025", "2026", "part", "teil", "folge"));
+
+        static List<String> tokens(String title) {
+            List<String> out = new ArrayList<>();
+            if (title == null) return out;
+            for (String t : title.toLowerCase(java.util.Locale.ROOT).split("[^\\p{L}\\p{N}]+")) {
+                if (t.length() >= 4 && !STOP.contains(t)) out.add(t);
+            }
+            return out;
+        }
+
+        double score(Vid v, double base) {
+            double s = base;
+            String ch = v.uploaderUrl == null ? "" : Db.norm(v.uploaderUrl);
+            Double cw = channel.get(ch);
+            if (cw != null) s += 0.9 * Math.log1p(cw);
+            double kw = 0;
+            for (String t : tokens(v.title)) {
+                Double w = words.get(t);
+                if (w != null) kw += Math.min(1.5, w);
+            }
+            s += 0.25 * Math.min(4, kw);
+            if (v.views > 0) s += 0.08 * Math.log10(v.views + 1);
+            if (v.publishedMs > 0) {
+                double ageDays = (System.currentTimeMillis() - v.publishedMs) / 86_400_000.0;
+                s += 0.6 * Math.exp(-ageDays / 10.0);
+            }
+            return s + rnd.nextDouble() * 0.35; // etwas Abwechslung bei jedem Laden
+        }
+    }
+
+    static class Scored {
+        final Vid v;
+        double score;
+
+        Scored(Vid v, double score) {
+            this.v = v;
+            this.score = score;
+        }
     }
 
     private static Home homeCache;
     private static long homeCacheAt;
 
-    /**
-     * Baut die Startseite ohne Konto:
-     * 1. Neu von deinen Kanälen (lokale Abos)
-     * 2. Empfohlen für dich: ähnliche Videos zu deinem Verlauf und zu deinen Kanälen,
-     *    bevorzugt von Kanälen, denen du noch nicht folgst (= ähnliche Creator)
-     * 3. Angesagt als Auffüllung, die sich endlos weiterladen lässt
-     */
+    public static synchronized void invalidateHome() {
+        homeCache = null;
+    }
+
     public static Home home(boolean force) throws Exception {
         synchronized (Repo.class) {
             if (!force && homeCache != null && System.currentTimeMillis() - homeCacheAt < 20 * 60_000) {
@@ -259,12 +411,11 @@ public final class Repo {
             }
         }
         Db db = App.db();
-        Set<String> watched = db.watchedIds();
+        List<Vid> history = db.history(250);
         Set<String> subUrls = db.subUrls();
-        Set<String> shown = new HashSet<>();
-        Home home = new Home();
+        Profile profile = new Profile(history, subUrls, db.hiddenKeys());
+        Home home = new Home(profile);
 
-        // Angesagt schon parallel anfangen
         Future<Paged> trendingJob = INNER.submit(() -> {
             try {
                 return kiosk(KIOSK_GAMING);
@@ -280,50 +431,45 @@ public final class Repo {
             }
         });
 
-        // 1. Neu von deinen Kanälen
+        // Kandidaten sammeln: id -> Bewertung (mehrfach gefundene Videos werden stärker)
+        Map<String, Scored> cands = new java.util.LinkedHashMap<>();
+
+        // 1. Neue Videos deiner Abos
         List<Vid> feed = Collections.emptyList();
         if (!subUrls.isEmpty()) {
             try {
                 feed = subsFeed(force);
             } catch (Exception ignored) {
             }
-            List<Vid> fresh = new ArrayList<>();
-            for (Vid v : feed) {
-                if (fresh.size() >= 8) break;
-                if (v.id != null && !watched.contains(v.id)) fresh.add(v);
-            }
-            if (fresh.size() < 4) {
-                for (Vid v : feed) {
-                    if (fresh.size() >= 8) break;
-                    if (!fresh.contains(v)) fresh.add(v);
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < feed.size(); i++) {
+                Vid v = feed.get(i);
+                double base;
+                if (v.publishedMs > 0) {
+                    double ageDays = (now - v.publishedMs) / 86_400_000.0;
+                    base = 2.6 * Math.exp(-ageDays / 4.0) + 0.4;
+                } else {
+                    base = Math.max(0.4, 2.2 - i * 0.08);
                 }
-            }
-            if (!fresh.isEmpty()) {
-                home.items.add(new VideoGrid.Section("Neu von deinen Kanälen", null));
-                for (Vid v : fresh) {
-                    shown.add(v.id);
-                    home.items.add(v);
-                }
+                addCand(cands, v, profile.score(v, base));
             }
         }
 
-        // 2. Empfohlen für dich – Ausgangsvideos sammeln
+        // 2. Ähnliche Videos zu dem, was du zuletzt geschaut hast (wichtigstes Signal)
         List<String> seeds = new ArrayList<>();
-        for (Vid v : db.history(6)) {
-            if (seeds.size() >= 3) break;
-            seeds.add(v.url);
+        for (Vid h : history) {
+            if (seeds.size() >= 8) break;
+            if (h.url != null && !seeds.contains(h.url)) seeds.add(h.url);
         }
-        Random rnd = new Random();
-        List<Vid> feedPool = new ArrayList<>(feed.size() > 20 ? feed.subList(0, 20) : feed);
-        Collections.shuffle(feedPool, rnd);
-        for (Vid v : feedPool) {
-            if (seeds.size() >= 6) break;
+        List<Vid> pool = new ArrayList<>(feed.size() > 15 ? feed.subList(0, 15) : feed);
+        Collections.shuffle(pool, profile.rnd);
+        for (Vid v : pool) {
+            if (seeds.size() >= 11) break;
             if (!seeds.contains(v.url)) seeds.add(v.url);
         }
-
-        List<Future<List<Vid>>> relatedJobs = new ArrayList<>();
+        List<Future<List<Vid>>> jobs = new ArrayList<>();
         for (String url : seeds) {
-            relatedJobs.add(INNER.submit(() -> {
+            jobs.add(INNER.submit(() -> {
                 try {
                     return related(url);
                 } catch (Exception e) {
@@ -331,49 +477,24 @@ public final class Repo {
                 }
             }));
         }
-        List<List<Vid>> relatedLists = new ArrayList<>();
-        for (Future<List<Vid>> f : relatedJobs) {
+        for (int j = 0; j < jobs.size(); j++) {
+            List<Vid> l;
             try {
-                relatedLists.add(f.get(45, TimeUnit.SECONDS));
-            } catch (Exception ignored) {
+                l = jobs.get(j).get(45, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                continue;
             }
-        }
-
-        // Abwechselnd aus allen Listen nehmen; Kanäle, denen du nicht folgst, zuerst
-        // (das sind die „ähnlichen Creator“), dann Videos deiner eigenen Kanäle.
-        List<Vid> fromNew = new ArrayList<>();
-        List<Vid> fromSubs = new ArrayList<>();
-        Map<String, Integer> perChannel = new HashMap<>();
-        int maxLen = 0;
-        for (List<Vid> l : relatedLists) maxLen = Math.max(maxLen, l.size());
-        for (int i = 0; i < maxLen; i++) {
-            for (List<Vid> l : relatedLists) {
-                if (i >= l.size()) continue;
+            // jüngere Ausgangsvideos zählen mehr
+            double seedWeight = 1.0 - j * 0.05;
+            for (int i = 0; i < l.size(); i++) {
                 Vid v = l.get(i);
-                if (v.id == null || v.live || watched.contains(v.id) || shown.contains(v.id)) continue;
-                String ch = v.uploaderUrl == null ? "" : Db.norm(v.uploaderUrl);
-                int n = perChannel.containsKey(ch) ? perChannel.get(ch) : 0;
-                if (n >= 3) continue; // Vielfalt: höchstens 3 Videos pro Kanal
-                perChannel.put(ch, n + 1);
-                shown.add(v.id);
-                if (subUrls.contains(ch)) fromSubs.add(v);
-                else fromNew.add(v);
+                if (v.live) continue;
+                addCand(cands, v, profile.score(v, seedWeight * 1.6 * (1 - i / 25.0)));
             }
-        }
-        List<Vid> recs = new ArrayList<>();
-        int a = 0, b = 0;
-        while ((a < fromNew.size() || b < fromSubs.size()) && recs.size() < 48) {
-            // etwa 3 neue Creator auf 1 bekannten
-            for (int k = 0; k < 3 && a < fromNew.size(); k++) recs.add(fromNew.get(a++));
-            if (b < fromSubs.size()) recs.add(fromSubs.get(b++));
-        }
-        if (!recs.isEmpty()) {
-            home.items.add(new VideoGrid.Section("Empfohlen für dich",
-                    "Passend zu deinem Verlauf und deinen Kanälen – auch von ähnlichen Creatorn"));
-            home.items.addAll(recs);
+            home.usedSeeds.add(seeds.get(j));
         }
 
-        // 3. Angesagt
+        // 3. Angesagt als leichte Zugabe
         Paged trending = null, music = null;
         try {
             trending = trendingJob.get(30, TimeUnit.SECONDS);
@@ -383,33 +504,94 @@ public final class Repo {
             music = musicJob.get(30, TimeUnit.SECONDS);
         } catch (Exception ignored) {
         }
-        List<Vid> hot = new ArrayList<>();
-        int max = Math.max(trending == null ? 0 : trending.items.size(), music == null ? 0 : music.items.size());
-        for (int i = 0; i < max; i++) {
-            if (trending != null && i < trending.items.size()) hot.add(trending.items.get(i));
-            if (music != null && i < music.items.size()) hot.add(music.items.get(i));
-        }
-        List<Vid> hotFiltered = new ArrayList<>();
-        for (Vid v : hot) {
-            if (v.id != null && !shown.contains(v.id)) {
-                shown.add(v.id);
-                hotFiltered.add(v);
+        boolean personal = !history.isEmpty() || !subUrls.isEmpty();
+        for (Paged p : new Paged[]{trending, music}) {
+            if (p == null) continue;
+            for (int i = 0; i < p.items.size(); i++) {
+                Vid v = p.items.get(i);
+                addCand(cands, v, profile.score(v, (personal ? 0.3 : 1.5) * (1 - i / 60.0)));
             }
         }
-        if (!hotFiltered.isEmpty()) {
-            home.items.add(new VideoGrid.Section(
-                    "Angesagt",
-                    recs.isEmpty() ? "Schau ein paar Videos oder folge Kanälen – dann wird die Startseite persönlich"
-                            : null));
-            home.items.addAll(hotFiltered);
-            home.more = trending != null ? trending : music;
+        home.trending = trending != null ? trending : music;
+
+        // Sortieren und für Vielfalt sorgen
+        List<Scored> sorted = new ArrayList<>(cands.values());
+        Collections.sort(sorted, (x, y) -> Double.compare(y.score, x.score));
+        List<Vid> out = new ArrayList<>();
+        for (Scored s : sorted) {
+            if (out.size() >= 24) break;
+            if (home.accept(s.v, 2)) out.add(s.v);
         }
+        for (Scored s : sorted) {
+            if (out.size() >= 48) break;
+            if (home.accept(s.v, 3)) out.add(s.v);
+        }
+        for (Vid v : out) home.seedQueue.add(v.url);
+        home.items.addAll(prep(out));
 
         synchronized (Repo.class) {
             homeCache = home;
             homeCacheAt = System.currentTimeMillis();
         }
         return home;
+    }
+
+    private static void addCand(Map<String, Scored> cands, Vid v, double score) {
+        if (v == null || v.id == null) return;
+        Scored s = cands.get(v.id);
+        if (s == null) {
+            cands.put(v.id, new Scored(v, score));
+        } else {
+            // in mehreren Listen gefunden: starkes Signal
+            s.score = Math.max(s.score, score) + 0.5;
+            if (s.v.publishedMs == 0 && v.publishedMs > 0) s.v.publishedMs = v.publishedMs;
+        }
+    }
+
+    // ---------------- Kanalbilder ----------------
+
+    private static Map<String, String> avatarMap;
+
+    private static synchronized Map<String, String> avatarMap() {
+        if (avatarMap == null) avatarMap = new HashMap<>(App.db().avatars());
+        return avatarMap;
+    }
+
+    /** Merkt sich Kanalbilder und ergänzt fehlende aus dem Zwischenspeicher. */
+    public static List<Vid> prep(List<Vid> list) {
+        if (list == null) return null;
+        Map<String, String> fresh = new HashMap<>();
+        Map<String, String> map = avatarMap();
+        synchronized (Repo.class) {
+            for (Vid v : list) {
+                if (v.uploaderUrl == null) continue;
+                String key = Db.norm(v.uploaderUrl);
+                if (v.isChannel && v.uploaderAvatar == null) v.uploaderAvatar = v.thumb;
+                if (v.uploaderAvatar != null) {
+                    if (!v.uploaderAvatar.equals(map.get(key))) {
+                        map.put(key, v.uploaderAvatar);
+                        fresh.put(key, v.uploaderAvatar);
+                    }
+                } else {
+                    v.uploaderAvatar = map.get(key);
+                }
+            }
+        }
+        if (!fresh.isEmpty()) {
+            try {
+                App.db().saveAvatars(fresh);
+            } catch (Exception ignored) {
+            }
+        }
+        return list;
+    }
+
+    public static void rememberAvatar(String channelUrl, String avatar) {
+        if (channelUrl == null || avatar == null) return;
+        Vid v = new Vid();
+        v.uploaderUrl = channelUrl;
+        v.uploaderAvatar = avatar;
+        prep(Collections.singletonList(v));
     }
 
     // ---------------- Ähnliche Videos ----------------
@@ -429,7 +611,7 @@ public final class Repo {
             if (cached != null) return cached;
         }
         StreamInfo info = StreamInfo.getInfo(yt(), url);
-        List<Vid> l = Vid.fromAll(info.getRelatedItems(), false);
+        List<Vid> l = prep(Vid.fromAll(info.getRelatedItems(), false));
         if (id != null) relatedCache.put(id, l);
         return l;
     }
