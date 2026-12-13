@@ -62,7 +62,6 @@ public class PlayerActivity extends Activity {
 
     private ExoPlayer player;
     private PlayerView playerView;
-    private LinearLayout topOverlay;
     private TextView titleView, metaView, skipToast, seekLabel, errorText, upNextTitle;
     private LinearLayout errorBox, relatedPanel;
     private LinearLayout btnChannel, btnSubscribe, btnLater, btnQuality, btnSpeed;
@@ -132,6 +131,7 @@ public class PlayerActivity extends Activity {
                 .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                 .build(), true);
         player.setPlaybackSpeed(Prefs.speed());
+        Ui.setButtonLabel(btnSpeed, speedLabel(Prefs.speed()));
         player.addListener(new Player.Listener() {
             @Override
             public void onPlaybackStateChanged(int state) {
@@ -148,7 +148,7 @@ public class PlayerActivity extends Activity {
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
-                android.util.Log.w("Flimmer", "Wiedergabefehler", error);
+                android.util.Log.w("MyTube", "Wiedergabefehler", error);
                 if (retries < 2 && url != null) {
                     // Links laufen nach einiger Zeit ab: neu laden und an gleicher Stelle weitermachen
                     retries++;
@@ -204,52 +204,24 @@ public class PlayerActivity extends Activity {
         playerView.setShowShuffleButton(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
         playerView.setKeepContentOnPlayerReset(false);
-        playerView.setControllerVisibilityListener((PlayerView.ControllerVisibilityListener) visibility -> {
-            controllerShown = visibility == View.VISIBLE;
-            topOverlay.animate().alpha(controllerShown ? 1f : 0f).setDuration(180)
-                    .withEndAction(() -> {
-                        if (!controllerShown) topOverlay.setVisibility(View.GONE);
-                    }).start();
-            if (controllerShown) topOverlay.setVisibility(View.VISIBLE);
-        });
+        playerView.setControllerVisibilityListener((PlayerView.ControllerVisibilityListener) visibility ->
+                controllerShown = visibility == View.VISIBLE);
 
-        // Oben: Titel, Kanal, Knöpfe
-        topOverlay = new LinearLayout(this);
-        topOverlay.setOrientation(LinearLayout.VERTICAL);
-        GradientDrawable topGrad = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xE6000000, 0x99000000, 0x00000000});
-        topOverlay.setBackground(topGrad);
-        int pad = Ui.dp(this, 40);
-        topOverlay.setPadding(pad, Ui.dp(this, 28), pad, Ui.dp(this, 60));
-        titleView = Ui.lines(Ui.text(this, 24, Color.WHITE, Ui.bold(this)), 2);
-        topOverlay.addView(titleView);
-        metaView = Ui.lines(Ui.text(this, 14, 0xFFDDDDDD, Ui.regular(this)), 1);
-        metaView.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 16));
-        topOverlay.addView(metaView);
-
-        LinearLayout buttons = new LinearLayout(this);
-        buttons.setOrientation(LinearLayout.HORIZONTAL);
-        buttons.setGravity(Gravity.CENTER_VERTICAL);
-        HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
-        hs.setClipToPadding(false);
-        hs.setPadding(Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
-        hs.addView(buttons);
-        topOverlay.addView(hs);
-
-        btnChannel = Ui.iconButton(this, 0, "Kanal");
-        channelAvatar = new ImageView(this);
+        // YouTube-artige Steuerung (layout/yt_controls.xml): Kanal, Titel, Leiste, Knöpfe
+        titleView = playerView.findViewById(R.id.yt_title);
+        metaView = playerView.findViewById(R.id.yt_meta);
+        channelAvatar = playerView.findViewById(R.id.yt_avatar);
         Ui.clipCircle(channelAvatar);
-        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24));
-        alp.rightMargin = Ui.dp(this, 8);
-        btnChannel.addView(channelAvatar, 0, alp);
+        LinearLayout buttons = playerView.findViewById(R.id.yt_actions);
+
+        btnChannel = Ui.iconButton(this, R.drawable.ic_person, "Kanal");
         btnSubscribe = Ui.iconButton(this, R.drawable.ic_subs, "Abonnieren");
         btnLater = Ui.iconButton(this, R.drawable.ic_later, "Später ansehen");
         btnQuality = Ui.iconButton(this, R.drawable.ic_quality, "Qualität");
-        btnSpeed = Ui.iconButton(this, R.drawable.ic_speed, "Tempo 1×");
+        btnSpeed = Ui.iconButton(this, R.drawable.ic_speed, "1×");
         for (View v : new View[]{btnChannel, btnSubscribe, btnLater, btnQuality, btnSpeed}) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
-            lp.rightMargin = Ui.dp(this, 12);
+            lp.leftMargin = Ui.dp(this, 12);
             buttons.addView(v, lp);
             v.setOnFocusChangeListener(chain(v.getOnFocusChangeListener()));
         }
@@ -260,10 +232,6 @@ public class PlayerActivity extends Activity {
         btnLater.setOnClickListener(v -> toggleLater());
         btnQuality.setOnClickListener(v -> showQualityDialog());
         btnSpeed.setOnClickListener(v -> showSpeedDialog());
-
-        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
-        root.addView(topOverlay, tlp);
-        topOverlay.setVisibility(View.GONE);
 
         // Hinweis „Sponsor übersprungen“
         skipToast = Ui.text(this, 15, Color.WHITE, Ui.semibold(this));
@@ -385,7 +353,7 @@ public class PlayerActivity extends Activity {
         info = si;
         vid = Vid.from(si);
         App.db().addHistory(vid);
-        related = Vid.fromAll(si.getRelatedItems(), false);
+        related = Repo.prep(Vid.fromAll(si.getRelatedItems(), false));
         Repo.cacheRelated(vid.id, related);
         relatedAdapter.notifyDataSetChanged();
         heights = Playback.heights(si);
@@ -395,12 +363,13 @@ public class PlayerActivity extends Activity {
         StringBuilder meta = new StringBuilder();
         if (si.getUploaderName() != null) meta.append(si.getUploaderName());
         String subs = Fmt.subs(si.getUploaderSubscriberCount());
-        if (subs != null) meta.append(" (").append(subs).append(")");
+        if (subs != null) meta.append("  •  ").append(subs);
         String views = Fmt.views(si.getViewCount(), vid.live);
         if (views != null) meta.append("  •  ").append(views);
         if (si.getTextualUploadDate() != null && !vid.live) meta.append("  •  ").append(si.getTextualUploadDate());
         metaView.setText(meta.toString());
-        Ui.setButtonLabel(btnChannel, si.getUploaderName() == null ? "Kanal" : si.getUploaderName());
+        Ui.setButtonLabel(btnChannel, "Kanal");
+        Repo.rememberAvatar(si.getUploaderUrl(), channelAvatarUrl);
         Glide.with(this).load(channelAvatarUrl).placeholder(new ColorDrawable(Ui.SURFACE)).circleCrop().into(channelAvatar);
         updateSubscribeButton();
         updateLaterButton();
@@ -588,7 +557,7 @@ public class PlayerActivity extends Activity {
                     d.dismiss();
                     player.setPlaybackSpeed(SPEEDS[which]);
                     Prefs.speed(SPEEDS[which]);
-                    Ui.setButtonLabel(btnSpeed, "Tempo " + speedLabel(SPEEDS[which]));
+                    Ui.setButtonLabel(btnSpeed, speedLabel(SPEEDS[which]));
                 })
                 .show();
     }

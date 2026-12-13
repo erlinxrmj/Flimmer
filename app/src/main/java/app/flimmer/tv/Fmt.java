@@ -61,6 +61,11 @@ public final class Fmt {
         return sb.toString();
     }
 
+    /** Zweite Zeile unter dem Titel: "1,2 Mio. Aufrufe • vor 3 Tagen". */
+    public static String stats(Vid v) {
+        return meta(v, false);
+    }
+
     public static String ago(long ms) {
         long diff = (System.currentTimeMillis() - ms) / 1000;
         if (diff < 60) return "gerade eben";

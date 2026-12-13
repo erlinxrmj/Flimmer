@@ -76,7 +76,7 @@ public class VideoGrid extends FrameLayout {
         list.setClipToPadding(false);
         list.setClipChildren(false);
         int side = Ui.dp(c, 28);
-        list.setPadding(side, Ui.dp(c, 12), side, Ui.dp(c, 48));
+        list.setPadding(side, Ui.dp(c, 12), side, Ui.dp(c, 60));
         list.setItemAnimator(null);
         list.setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
         addView(list, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
@@ -149,6 +149,14 @@ public class VideoGrid extends FrameLayout {
         items.addAll(more);
         adapter.notifyItemRangeInserted(start, more.size());
         loadingMore = false;
+    }
+
+    /** Eine Kachel entfernen (z. B. nach „Nicht interessiert“). */
+    public void remove(Object item) {
+        int i = items.indexOf(item);
+        if (i < 0) return;
+        items.remove(i);
+        adapter.notifyItemRemoved(i);
     }
 
     public int contentCount() {
@@ -288,8 +296,9 @@ public class VideoGrid extends FrameLayout {
 
     private class VideoHolder extends RecyclerView.ViewHolder {
         final Thumb thumbBox;
-        final ImageView thumb;
-        final TextView duration, title, meta;
+        final ImageView thumb, avatar;
+        final TextView duration, title, channel, stats, initial;
+        final FrameLayout avatarBox;
         final View progressTrack, progressFill;
         final View ring;
         Vid vid;
@@ -301,11 +310,11 @@ public class VideoGrid extends FrameLayout {
             int m = Ui.dp(c, 8);
             RecyclerView.LayoutParams lp = new RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.setMargins(m, m, m, Ui.dp(c, 14));
+            lp.setMargins(m, m, m, Ui.dp(c, 18));
             card.setLayoutParams(lp);
             card.setFocusable(true);
             card.setClickable(true);
-            card.setPadding(Ui.dp(c, 6), Ui.dp(c, 6), Ui.dp(c, 6), Ui.dp(c, 10));
+            card.setPadding(Ui.dp(c, 4), Ui.dp(c, 4), Ui.dp(c, 4), Ui.dp(c, 4));
 
             float radius = Ui.dp(c, 12);
             thumbBox = new Thumb(c);
@@ -315,9 +324,9 @@ public class VideoGrid extends FrameLayout {
             thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
             thumbBox.addView(thumb, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
-            duration = Ui.text(c, 12, Color.WHITE, Ui.semibold(c));
+            duration = Ui.text(c, 12, Color.WHITE, Ui.medium(c));
             duration.setBackground(Ui.round(0xCC000000, Ui.dp(c, 4)));
-            duration.setPadding(Ui.dp(c, 5), Ui.dp(c, 3), Ui.dp(c, 5), Ui.dp(c, 3));
+            duration.setPadding(Ui.dp(c, 4), Ui.dp(c, 2), Ui.dp(c, 4), Ui.dp(c, 2));
             LayoutParams dlp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
                     Gravity.BOTTOM | Gravity.END);
             dlp.setMargins(0, 0, Ui.dp(c, 8), Ui.dp(c, 8));
@@ -331,27 +340,53 @@ public class VideoGrid extends FrameLayout {
             thumbBox.addView(progressFill, new LayoutParams(0, Ui.dp(c, 4), Gravity.BOTTOM | Gravity.START));
 
             ring = new View(c);
-            ring.setBackground(Ui.ring(Color.WHITE, Ui.dp(c, 3), radius));
+            ring.setBackground(Ui.ring(Color.WHITE, Ui.dp(c, 4), radius));
             ring.setVisibility(GONE);
             thumbBox.addView(ring, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
 
             card.addView(thumbBox, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-            title = Ui.lines(Ui.text(c, 15, Ui.TEXT, Ui.semibold(c)), 2);
+            // Zeile unter dem Bild: Kanalbild links, Texte rechts – wie bei YouTube
+            LinearLayout info = new LinearLayout(c);
+            info.setOrientation(LinearLayout.HORIZONTAL);
+            info.setPadding(0, Ui.dp(c, 12), 0, 0);
+
+            avatarBox = new FrameLayout(c);
+            GradientDrawable oval = new GradientDrawable();
+            oval.setShape(GradientDrawable.OVAL);
+            oval.setColor(Ui.SURFACE);
+            avatarBox.setBackground(oval);
+            Ui.clipCircle(avatarBox);
+            initial = Ui.text(c, 15, Color.WHITE, Ui.medium(c));
+            initial.setGravity(Gravity.CENTER);
+            avatarBox.addView(initial, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+            avatar = new ImageView(c);
+            avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            avatarBox.addView(avatar, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(Ui.dp(c, 36), Ui.dp(c, 36));
+            alp.rightMargin = Ui.dp(c, 12);
+            info.addView(avatarBox, alp);
+
+            LinearLayout texts = new LinearLayout(c);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            title = Ui.lines(Ui.text(c, 15, Ui.TEXT, Ui.medium(c)), 2);
             title.setLineSpacing(Ui.dp(c, 3), 1f);
-            title.setPadding(Ui.dp(c, 2), Ui.dp(c, 10), Ui.dp(c, 2), 0);
-            card.addView(title);
-            meta = Ui.lines(Ui.text(c, 12.5f, Ui.TEXT2, Ui.regular(c)), 2);
-            meta.setLineSpacing(Ui.dp(c, 2), 1f);
-            meta.setPadding(Ui.dp(c, 2), Ui.dp(c, 6), Ui.dp(c, 2), 0);
-            card.addView(meta);
+            texts.addView(title);
+            channel = Ui.lines(Ui.text(c, 13, Ui.TEXT2, Ui.regular(c)), 1);
+            channel.setPadding(0, Ui.dp(c, 6), 0, 0);
+            texts.addView(channel);
+            stats = Ui.lines(Ui.text(c, 13, Ui.TEXT2, Ui.regular(c)), 1);
+            stats.setPadding(0, Ui.dp(c, 3), 0, 0);
+            texts.addView(stats);
+            info.addView(texts, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+            card.addView(info);
 
             card.setOnFocusChangeListener((v, has) -> {
                 ring.setVisibility(has ? VISIBLE : GONE);
-                card.setBackground(has ? Ui.round(0x1FFFFFFF, Ui.dp(c, 16)) : null);
-                card.animate().scaleX(has ? 1.04f : 1f).scaleY(has ? 1.04f : 1f).setDuration(140).start();
+                card.animate().scaleX(has ? 1.05f : 1f).scaleY(has ? 1.05f : 1f).setDuration(150).start();
                 card.setElevation(has ? Ui.dp(c, 8) : 0);
+                title.setTextColor(has ? Color.WHITE : Ui.TEXT);
             });
             card.setOnClickListener(v -> {
                 if (listener != null && vid != null) listener.onVideo(vid);
@@ -364,16 +399,34 @@ public class VideoGrid extends FrameLayout {
 
         void bind(Vid v) {
             vid = v;
+            Context c = itemView.getContext();
             title.setText(v.title);
-            meta.setText(Fmt.meta(v, showUploader));
+            if (showUploader) {
+                avatarBox.setVisibility(VISIBLE);
+                channel.setVisibility(VISIBLE);
+                channel.setText(v.uploader == null ? "" : v.uploader);
+                String name = v.uploader == null ? "?" : v.uploader.trim();
+                initial.setText(name.isEmpty() ? "?" : name.substring(0, 1).toUpperCase());
+                ((GradientDrawable) avatarBox.getBackground()).setColor(Ui.avatarColor(v.uploader));
+                if (v.uploaderAvatar != null) {
+                    Glide.with(avatar).load(v.uploaderAvatar).circleCrop().into(avatar);
+                } else {
+                    Glide.with(avatar).clear(avatar);
+                    avatar.setImageDrawable(null);
+                }
+            } else {
+                avatarBox.setVisibility(GONE);
+                channel.setVisibility(GONE);
+            }
+            stats.setText(Fmt.stats(v));
             if (v.live) {
-                duration.setText("LIVE");
-                duration.setBackground(Ui.round(Ui.LIVE, Ui.dp(itemView.getContext(), 4)));
+                duration.setText("● LIVE");
+                duration.setBackground(Ui.round(Ui.LIVE, Ui.dp(c, 4)));
                 duration.setVisibility(VISIBLE);
             } else {
                 String d = v.isShort && v.durationSec <= 0 ? "SHORTS" : Fmt.duration(v.durationSec);
                 duration.setText(d);
-                duration.setBackground(Ui.round(0xCC000000, Ui.dp(itemView.getContext(), 4)));
+                duration.setBackground(Ui.round(0xCC000000, Ui.dp(c, 4)));
                 duration.setVisibility(d == null ? GONE : VISIBLE);
             }
             boolean showProgress = v.positionMs > 5000 && v.durationSec > 0;
@@ -383,7 +436,7 @@ public class VideoGrid extends FrameLayout {
                 float frac = Math.min(1f, v.positionMs / (v.durationSec * 1000f));
                 thumbBox.post(() -> {
                     ViewGroup.LayoutParams lp = progressFill.getLayoutParams();
-                    lp.width = Math.max(Ui.dp(itemView.getContext(), 4), (int) (thumbBox.getWidth() * frac));
+                    lp.width = Math.max(Ui.dp(c, 4), (int) (thumbBox.getWidth() * frac));
                     progressFill.setLayoutParams(lp);
                 });
             }
